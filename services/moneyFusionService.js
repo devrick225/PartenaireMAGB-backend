@@ -1,5 +1,6 @@
 const { FusionPay } = require('fusionpay');
 const websocketService = require('./websocketService');
+const monitoring = require('../utils/monitoring');
 const { completePayment, failPayment } = require('./paymentCompletionService');
 
 class MoneyFusionService {
@@ -203,6 +204,12 @@ class MoneyFusionService {
     }
     const message = `MoneyFusion injoignable : ${failures.join(' | ')}`;
     console.error(`❌ ${message}`);
+    // Toutes les occurrences sont regroupées dans une seule alerte Sentry
+    monitoring.captureMessage('MoneyFusion injoignable', {
+      level: 'error',
+      fingerprint: ['moneyfusion-unreachable'],
+      extra: { token, failures }
+    });
     throw new Error(message);
   }
 
@@ -553,84 +560,148 @@ class MoneyFusionService {
   }
 
   /**
-   * Vérifier automatiquement les paiements en attente et marquer comme échoués si nécessaire
+   * Rattrapage automatique des paiements MoneyFusion (appelé par la tâche cron).
+   *
+   * 1. Paiements « en attente » : on interroge MoneyFusion et on applique le statut réel
+   *    (payé → complété, échoué → échoué). Un webhook manqué ne bloque donc plus personne.
+   * 2. Paiements encore en attente chez MoneyFusion au-delà du délai d'expiration
+   *    (PAYMENT_EXPIRY_MINUTES, 60 min par défaut) : passés en « expiré », le donateur
+   *    peut relancer un paiement.
+   * 3. Paiements expirés depuis moins de 24 h : revérifiés, au cas où le donateur aurait
+   *    finalisé le paiement en retard (ils repassent alors en « complété »).
+   *
+   * Si MoneyFusion est injoignable, rien n'est expiré : on ne clôt jamais un paiement
+   * dont on ignore s'il a été encaissé.
+   *
+   * @param {object|number} options  { minAgeMinutes, lookbackHours } — un nombre est
+   *   interprété comme un âge minimal en heures (ancienne signature).
    */
-  async checkPendingPayments(maxAge = 24) { // 24 heures par défaut
-    try {
-      const Payment = require('../models/Payment');
-      
-      // Trouver les paiements MoneyFusion en attente depuis plus de maxAge heures
-      const cutoffDate = new Date(Date.now() - (maxAge * 60 * 60 * 1000));
-      // Au-delà de ce délai, un paiement toujours en attente chez le fournisseur est considéré expiré
-      const expiryHours = Math.max(parseInt(process.env.PAYMENT_EXPIRY_HOURS, 10) || 24, maxAge);
-      const expiryCutoff = new Date(Date.now() - (expiryHours * 60 * 60 * 1000));
-      
-      const pendingPayments = await Payment.find({
-        provider: 'moneyfusion',
-        status: { $in: ['pending', 'processing'] },
-        createdAt: { $lt: cutoffDate }
-      }).populate('donation user');
+  async checkPendingPayments(options = {}) {
+    const Payment = require('../models/Payment');
+    const opts = typeof options === 'number' ? { minAgeMinutes: options * 60 } : options;
+    const minAgeMinutes = opts.minAgeMinutes ?? 5;
+    const lookbackHours = opts.lookbackHours ?? 24;
+    const now = Date.now();
+    const expiryMs = this.getExpiryMinutes() * 60 * 1000;
+    const results = { checked: 0, completed: 0, failed: 0, expired: 0, recovered: 0, errors: 0, skipped: false };
 
-      console.log(`🔍 MoneyFusion - Vérification de ${pendingPayments.length} paiements en attente`);
+    const pendingPayments = await Payment.find({
+      provider: 'moneyfusion',
+      status: { $in: ['pending', 'processing'] },
+      createdAt: { $lt: new Date(now - minAgeMinutes * 60 * 1000) }
+    }).sort({ createdAt: -1 }).limit(200);
 
-      const results = {
-        checked: 0,
-        completed: 0,
-        failed: 0,
-        errors: 0
-      };
+    const recentlyExpired = await Payment.find({
+      provider: 'moneyfusion',
+      status: 'expired',
+      'moneyfusion.token': { $exists: true, $ne: null },
+      updatedAt: { $gt: new Date(now - lookbackHours * 60 * 60 * 1000) }
+    }).sort({ updatedAt: -1 }).limit(100);
 
-      for (const payment of pendingPayments) {
-        try {
-          results.checked++;
-          
-          // Vérifier le statut auprès de MoneyFusion
-          // Le token est stocké dans payment.moneyfusion.token selon la doc
-          const token = payment.moneyfusion?.token || payment.transaction?.externalId;
-          if (!token) {
-            console.warn(`⚠️ Paiement ${payment._id} sans token MoneyFusion, ignoré`);
-            results.errors++;
-            continue;
-          }
-          
-          // verifyPayment met déjà à jour le paiement, le don et les statistiques
-          // (via paymentCompletionService) : ne rien refaire ici, seulement compter.
-          const verificationResult = await this.verifyPayment(token, payment);
+    console.log(`🔍 MoneyFusion - Rattrapage : ${pendingPayments.length} en attente, ${recentlyExpired.length} expiré(s) récents`);
 
-          if (verificationResult.verificationError) {
-            results.errors++;
-            console.warn(`⚠️ Paiement ${payment._id}: MoneyFusion injoignable, statut inchangé`);
-          } else if (verificationResult.status === 'completed') {
-            results.completed++;
-            console.log(`✅ Paiement ${payment._id} marqué comme complété`);
-          } else if (verificationResult.status === 'failed') {
-            results.failed++;
-            console.log(`❌ Paiement ${payment._id} marqué comme échoué`);
-          } else if (payment.createdAt < expiryCutoff) {
-            // Le fournisseur a répondu mais le paiement n'a jamais été finalisé :
-            // on le clôt pour qu'il ne soit pas revérifié indéfiniment.
-            await failPayment(payment, 'Paiement expiré (non finalisé dans le délai imparti)', {
-              status: 'expired',
-              code: 'PAYMENT_EXPIRED',
-              source: 'cron_moneyfusion'
-            });
-            results.failed++;
-            console.log(`⌛ Paiement ${payment._id} expiré`);
-          }
-          
-        } catch (error) {
-          results.errors++;
-          console.error(`❌ Erreur vérification paiement ${payment._id}:`, error.message);
-        }
+    // Coupe-circuit : si MoneyFusion ne répond pas plusieurs fois de suite, on arrête
+    // le passage plutôt que d'enchaîner des délais d'attente.
+    let consecutiveFailures = 0;
+    const MAX_CONSECUTIVE_FAILURES = 3;
+
+    const fetchStatus = async (token) => {
+      try {
+        const response = await this.fetchPaymentStatus(token);
+        if (!response?.statut || !response.data) throw new Error(response?.message || 'Réponse invalide de MoneyFusion');
+        consecutiveFailures = 0;
+        return response;
+      } catch (error) {
+        consecutiveFailures++;
+        results.errors++;
+        console.warn(`⚠️ MoneyFusion injoignable pour ${token}: ${error.message}`);
+        return null;
       }
+    };
 
-      console.log(`🔍 MoneyFusion - Vérification terminée:`, results);
-      return results;
+    for (const payment of pendingPayments) {
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) { results.skipped = true; break; }
+      results.checked++;
 
-    } catch (error) {
-      console.error('❌ Erreur vérification paiements en attente:', error);
-      throw error;
+      try {
+        const token = payment.moneyfusion?.token || payment.transaction?.externalId;
+        const expiresAt = payment.transaction?.expiresAt?.getTime() ?? (payment.createdAt.getTime() + expiryMs);
+        const isOverdue = now > expiresAt;
+
+        if (!token) {
+          // Initialisation jamais aboutie : rien à vérifier chez MoneyFusion
+          if (isOverdue) {
+            const { changed } = await failPayment(payment, 'Paiement expiré (initialisation non aboutie)', {
+              status: 'expired', code: 'PAYMENT_EXPIRED', source: 'cron_moneyfusion'
+            });
+            if (changed) results.expired++;
+          }
+          continue;
+        }
+
+        const response = await fetchStatus(token);
+        if (!response) continue; // statut inconnu : on ne touche à rien
+
+        const previousStatus = payment.status;
+        await this.updatePaymentAndDonationStatus(payment, response.data, response);
+
+        if (payment.status === 'completed') {
+          results.completed++;
+          console.log(`✅ [Rattrapage] Paiement ${payment._id} complété (token ${token})`);
+        } else if (payment.status === 'failed') {
+          results.failed++;
+        } else if (isOverdue) {
+          const { changed } = await failPayment(payment, 'Paiement expiré : non finalisé dans le délai imparti', {
+            status: 'expired', code: 'PAYMENT_EXPIRED', source: 'cron_moneyfusion'
+          });
+          if (changed) {
+            results.expired++;
+            console.log(`⌛ [Rattrapage] Paiement ${payment._id} expiré`);
+          }
+        }
+
+        if (previousStatus !== payment.status) {
+          try {
+            websocketService.notifyPaymentStatusUpdate(payment, previousStatus, payment.status);
+          } catch (wsError) {
+            console.warn('⚠️ Erreur notification WebSocket:', wsError.message);
+          }
+        }
+      } catch (error) {
+        results.errors++;
+        console.error(`❌ [Rattrapage] Erreur paiement ${payment._id}:`, error.message);
+      }
     }
+
+    // Paiements expirés mais finalisés en retard par le donateur
+    for (const payment of recentlyExpired) {
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) { results.skipped = true; break; }
+      try {
+        const response = await fetchStatus(payment.moneyfusion.token);
+        if (response?.data?.statut !== 'paid') continue;
+
+        await this.updatePaymentAndDonationStatus(payment, response.data, response);
+        if (payment.status === 'completed') {
+          results.recovered++;
+          console.log(`💰 [Rattrapage] Paiement expiré ${payment._id} finalement payé → complété`);
+        }
+      } catch (error) {
+        results.errors++;
+        console.error(`❌ [Rattrapage] Erreur paiement expiré ${payment._id}:`, error.message);
+      }
+    }
+
+    if (results.skipped) {
+      console.error('❌ [Rattrapage] MoneyFusion injoignable à plusieurs reprises, passage interrompu');
+    }
+    console.log('🔍 MoneyFusion - Rattrapage terminé:', results);
+    return results;
+  }
+
+  /** Délai (minutes) au-delà duquel un paiement non finalisé est considéré expiré */
+  getExpiryMinutes() {
+    const value = parseInt(process.env.PAYMENT_EXPIRY_MINUTES, 10);
+    return Number.isFinite(value) && value > 0 ? value : 60;
   }
 
   /**

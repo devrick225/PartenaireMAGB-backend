@@ -4,6 +4,7 @@ const fusionPayService = require('./fusionPayService');
 const geniusPayService = require('./geniusPayService');
 const paymentService = require('./paymentService');
 const { amountInXofExpr } = require('../utils/currency');
+const monitoring = require('../utils/monitoring');
 const { processDueRecurringDonations, remindUnpaidOccurrences } = require('./recurringDonationService');
 
 class CronJobsService {
@@ -31,9 +32,15 @@ class CronJobsService {
     console.log('✅ Tâches cron initialisées avec succès');
   }
 
-  // Vérification automatique des paiements en attente (toutes les 30 minutes)
+  // Rattrapage automatique des paiements en attente (toutes les 10 minutes)
   setupPaymentVerificationJob() {
-    const job = cron.schedule('*/30 * * * *', async () => {
+    const job = cron.schedule('*/10 * * * *', async () => {
+      // Un passage peut durer si un fournisseur répond lentement : pas de chevauchement
+      if (this.paymentVerificationRunning) {
+        console.log('⏭️ [CRON] Vérification précédente encore en cours, passage ignoré');
+        return;
+      }
+      this.paymentVerificationRunning = true;
       try {
         console.log('🔍 [CRON] Début vérification paiements en attente...');
         
@@ -46,11 +53,19 @@ class CronJobsService {
 
         // Vérifier MoneyFusion
         try {
-          const mfResults = await moneyFusionService.checkPendingPayments(2); // 2 heures
+          // Paiements de plus de 5 min : laisse au webhook le temps d'arriver
+          const mfResults = await moneyFusionService.checkPendingPayments({ minAgeMinutes: 5 });
           results.moneyfusion = mfResults;
-          console.log('✅ MoneyFusion vérification terminée:', mfResults);
+          if (mfResults.skipped) {
+            monitoring.captureMessage('MoneyFusion injoignable : rattrapage des paiements interrompu', {
+              level: 'error',
+              fingerprint: ['moneyfusion-unreachable'],
+              extra: mfResults
+            });
+          }
         } catch (error) {
           console.error('❌ Erreur vérification MoneyFusion:', error.message);
+          monitoring.captureException(error, { tags: { job: 'paymentVerification', provider: 'moneyfusion' } });
           results.moneyfusion.errors++;
         }
 
@@ -88,6 +103,9 @@ class CronJobsService {
 
       } catch (error) {
         console.error('❌ [CRON] Erreur vérification paiements:', error);
+        monitoring.captureException(error, { tags: { job: 'paymentVerification' } });
+      } finally {
+        this.paymentVerificationRunning = false;
       }
     }, {
       scheduled: false,
@@ -96,7 +114,7 @@ class CronJobsService {
 
     this.jobs.set('paymentVerification', job);
     job.start();
-    console.log('✅ Tâche cron vérification paiements activée (toutes les 30min)');
+    console.log('✅ Tâche cron rattrapage paiements activée (toutes les 10 min)');
   }
 
   // Nettoyage et mise à jour des statistiques (quotidien à 3h du matin)
@@ -170,6 +188,7 @@ class CronJobsService {
 
       } catch (error) {
         console.error('❌ [CRON] Erreur mise à jour statistiques:', error);
+        monitoring.captureException(error, { tags: { job: 'cron', step: 'Erreur mise à jour statistiques:' } });
       }
     }, {
       scheduled: false,
@@ -193,6 +212,7 @@ class CronJobsService {
         console.log('📅 [CRON] Relances d\'échéances impayées:', reminders);
       } catch (error) {
         console.error('❌ [CRON] Erreur dons récurrents:', error);
+        monitoring.captureException(error, { tags: { job: 'cron', step: 'Erreur dons récurrents:' } });
       }
     }, {
       scheduled: false,
@@ -239,6 +259,7 @@ class CronJobsService {
         }
       } catch (error) {
         console.error('❌ [CRON] Erreur rapprochement:', error);
+        monitoring.captureException(error, { tags: { job: 'cron', step: 'Erreur rapprochement:' } });
       }
     }, {
       scheduled: false,
@@ -275,6 +296,7 @@ class CronJobsService {
 
       } catch (error) {
         console.error('❌ [CRON] Erreur nettoyage:', error);
+        monitoring.captureException(error, { tags: { job: 'cron', step: 'Erreur nettoyage:' } });
       }
     }, {
       scheduled: false,
@@ -291,8 +313,8 @@ class CronJobsService {
     console.log('🔍 Vérification manuelle des paiements...');
     
     try {
-      // 0 = vérifier tous les paiements en attente, quel que soit leur âge
-      const mfResults = await moneyFusionService.checkPendingPayments(0);
+      // Vérifier tous les paiements en attente, quel que soit leur âge
+      const mfResults = await moneyFusionService.checkPendingPayments({ minAgeMinutes: 0 });
       console.log('✅ Vérification manuelle MoneyFusion terminée:', mfResults);
 
       let gpResults = { checked: 0, completed: 0, failed: 0, errors: 0 };

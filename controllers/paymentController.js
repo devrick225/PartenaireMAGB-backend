@@ -454,6 +454,11 @@ const initializePayment = async (req, res) => {
       // Mettre à jour le statut
       payment.status = 'processing';
       payment.transaction.externalId = initializationResult.transactionId || initializationResult.paymentIntentId || initializationResult.orderId;
+      // Échéance du paiement : au-delà, la tâche de rattrapage le passe en « expiré »
+      // (calculée à chaque initialisation, y compris quand un paiement est relancé)
+      if (provider === 'moneyfusion') {
+        payment.transaction.expiresAt = new Date(Date.now() + moneyFusionService.getExpiryMinutes() * 60 * 1000);
+      }
       
       // Ajouter à l'historique
       payment.addToHistory('initiated', `Paiement initié avec ${provider}`, null, initializationResult);

@@ -1,3 +1,7 @@
+// Sentry doit être initialisé avant tout autre module
+require('./instrument');
+const Sentry = require('@sentry/node');
+const monitoring = require('./utils/monitoring');
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
@@ -144,6 +148,17 @@ app.use('*', (req, res) => {
   });
 });
 
+// Alertes Sentry pour les erreurs serveur (5xx), avant notre gestionnaire d'erreurs
+if (process.env.SENTRY_DSN) {
+  Sentry.setupExpressErrorHandler(app, {
+    shouldHandleError(err) {
+      if (err.name === 'ValidationError' || err.name === 'CastError' || err.code === 11000) return false;
+      const status = err.statusCode || err.status;
+      return !status || status >= 500;
+    }
+  });
+}
+
 // Middleware de gestion d'erreurs
 app.use(errorHandler);
 
@@ -231,8 +246,10 @@ if (require.main === module) {
 
   process.on('uncaughtException', (err) => {
     console.error('💥 Uncaught Exception:', err);
-    // Crasher proprement — une exception non capturée laisse le process dans un état instable
-    process.exit(1);
+    // Crasher proprement — une exception non capturée laisse le process dans un état instable.
+    // On laisse d'abord à Sentry le temps d'envoyer l'alerte.
+    monitoring.captureException(err, { tags: { kind: 'uncaughtException' } });
+    monitoring.flush().finally(() => process.exit(1));
   });
 
   startServer();
