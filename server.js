@@ -172,6 +172,8 @@ const startServer = async () => {
   await connectDB();
   
   const server = app.listen(PORT, () => {
+    // Version déployée (Render fournit RENDER_GIT_COMMIT) : permet de vérifier dans les logs quel code tourne
+    console.log(`🏷️ Version déployée : ${process.env.RENDER_GIT_COMMIT || 'inconnue'} | Node ${process.version}`);
     console.log(`🚀 Serveur démarré sur le port ${PORT}`);
     console.log(`🏥 Health check: http://localhost:${PORT}/health`);
   });

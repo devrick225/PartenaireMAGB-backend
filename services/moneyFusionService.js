@@ -180,17 +180,30 @@ class MoneyFusionService {
    * On appelle directement l'adresse sans « www. », qui fonctionne.
    */
   async fetchPaymentStatus(token) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    try {
-      const res = await fetch(`${this.webhookCheckUrl}/${encodeURIComponent(token)}`, { signal: controller.signal });
-      if (!res.ok && res.status !== 201) {
-        throw new Error(`MoneyFusion HTTP ${res.status}`);
+    // Adresse sans « www. » d'abord (celle qui répond), puis l'ancienne en secours.
+    const bases = [this.webhookCheckUrl, 'https://www.pay.moneyfusion.net/paiementNotif'];
+    const failures = [];
+    for (const base of bases) {
+      const url = `${base}/${encodeURIComponent(token)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok && res.status !== 201) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return await res.json();
+      } catch (error) {
+        // « fetch failed » masque la vraie raison : on la remonte (DNS, refus, certificat, délai…)
+        const cause = error.cause ? `${error.cause.code || ''} ${error.cause.message || ''}`.trim() : '';
+        failures.push(`${new URL(base).host} → ${error.name === 'AbortError' ? 'délai dépassé (15s)' : error.message}${cause ? ` [${cause}]` : ''}`);
+      } finally {
+        clearTimeout(timer);
       }
-      return await res.json();
-    } finally {
-      clearTimeout(timer);
     }
+    const message = `MoneyFusion injoignable : ${failures.join(' | ')}`;
+    console.error(`❌ ${message}`);
+    throw new Error(message);
   }
 
   /**
