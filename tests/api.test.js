@@ -45,6 +45,15 @@ beforeAll(async () => {
     statut: providers.moneyFusionConfirmed ? 'paid' : 'pending',
     data: {}
   });
+  // Le service interroge MoneyFusion via fetchPaymentStatus (plus via le SDK) : simuler les deux
+  moneyFusionService.fetchPaymentStatus = async (token) => {
+    if (providers.moneyFusionStatut === 'THROW') throw new Error('network down');
+    return {
+      statut: true,
+      message: 'ok',
+      data: { statut: providers.moneyFusionStatut, tokenPay: token, Montant: 5000, numeroTransaction: 'TX1', moyen: 'orange' }
+    };
+  };
   require('fusionpay').FusionPay.prototype.checkPaymentStatus = async function(token) {
     if (providers.moneyFusionStatut === 'THROW') throw new Error('network down');
     return {
@@ -376,10 +385,15 @@ describe('Finalisation des paiements (MoneyFusion)', () => {
     const paidPayment = await helpers.createMoneyFusionPayment(Payment, user, paidDonation);
     await Payment.collection.updateOne({ _id: paidPayment._id }, { $set: { createdAt: new Date(Date.now() - 3 * 3600 * 1000) } });
 
+    // MoneyFusion répond « payé » pour tous les jetons : le paiement en attente est complété
+    // et l'ancien paiement expiré, payé en retard, est rattrapé. Deux passages du cron ne
+    // doivent compter chaque don qu'une seule fois.
     providers.moneyFusionStatut = 'paid';
     await moneyFusionService.checkPendingPayments(2);
+    await moneyFusionService.checkPendingPayments(2);
     expect((await Payment.findById(paidPayment._id)).status).toBe('completed');
-    expect((await User.findById(user._id)).donationCount).toBe(1);
+    expect((await Payment.findById(oldPayment._id)).status).toBe('completed');
+    expect((await User.findById(user._id)).donationCount).toBe(2);
   });
 });
 

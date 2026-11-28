@@ -84,7 +84,7 @@ class CronJobsService {
         // Vérifier GeniusPay (si disponible)
         try {
           if (geniusPayService && typeof geniusPayService.checkPendingPayments === 'function') {
-            const gpResults = await geniusPayService.checkPendingPayments(2); // 2 heures
+            const gpResults = await geniusPayService.checkPendingPayments(5 / 60); // dès 5 minutes, comme MoneyFusion (le webhook peut ne jamais arriver)
             results.geniuspay = gpResults;
             console.log('✅ GeniusPay vérification terminée:', gpResults);
           }

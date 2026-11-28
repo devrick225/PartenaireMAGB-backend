@@ -11,6 +11,8 @@ class GeniusPayService {
     this.webhookSecret = process.env.GENIUSPAY_WEBHOOK_SECRET;
     this.retryAttempts = 3;
     this.retryDelay = 5000;
+    // Sans délai maximal, un appel à GeniusPay qui ne répond pas bloque la requête indéfiniment
+    this.requestTimeout = parseInt(process.env.GENIUSPAY_TIMEOUT_MS, 10) || 15000;
   }
 
   /**
@@ -88,7 +90,8 @@ class GeniusPayService {
       };
 
       const response = await axios.post(`${this.apiUrl}/payments`, payload, {
-        headers: this.getAuthHeaders()
+        headers: this.getAuthHeaders(),
+        timeout: this.requestTimeout
       });
 
       const data = response.data?.data;
@@ -133,8 +136,9 @@ class GeniusPayService {
 
     for (let attempt = 1; attempt <= this.retryAttempts; attempt++) {
       try {
-        const response = await axios.get(`${this.apiUrl}/payments/${reference}`, {
-          headers: this.getAuthHeaders()
+        const response = await axios.get(`${this.apiUrl}/payments/${encodeURIComponent(reference)}`, {
+          headers: this.getAuthHeaders(),
+          timeout: this.requestTimeout
         });
 
         const data = response.data?.data;
@@ -279,7 +283,14 @@ class GeniusPayService {
       return false;
     }
 
-    const timestampMs = parseInt(timestamp, 10) * 1000;
+    if (!this.webhookSecret) {
+      console.error('❌ GENIUSPAY_WEBHOOK_SECRET non configuré : impossible de vérifier les webhooks');
+      return false;
+    }
+
+    // Accepter un timestamp en secondes ou en millisecondes
+    const rawTimestamp = parseInt(timestamp, 10);
+    const timestampMs = rawTimestamp > 1e12 ? rawTimestamp : rawTimestamp * 1000;
     if (!timestampMs || Math.abs(Date.now() - timestampMs) > 5 * 60 * 1000) {
       console.warn('⚠️ GeniusPay - Timestamp webhook hors de la fenêtre de 5 minutes');
       return false;
@@ -291,9 +302,12 @@ class GeniusPayService {
       .update(message)
       .digest('hex');
 
+    // Tolérer un éventuel préfixe « sha256= » et les majuscules
+    const receivedSignature = String(signature).trim().replace(/^sha256=/i, '').toLowerCase();
+
     try {
       return crypto.timingSafeEqual(
-        Buffer.from(signature, 'hex'),
+        Buffer.from(receivedSignature, 'hex'),
         Buffer.from(expectedSignature, 'hex')
       );
     } catch (error) {
