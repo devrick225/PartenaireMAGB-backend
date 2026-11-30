@@ -104,6 +104,11 @@ const register = async (req, res) => {
       ...(partnerType === 'archange' ? { partnerType: 'archange', archangeSince: new Date() } : {})
     });
 
+    // Badge « Archange du RIA » dès l'inscription (ne lève jamais d'erreur)
+    if (user.partnerType === 'archange') {
+      await require('../services/badgeService').evaluateBadges(user._id);
+    }
+
     // Créer automatiquement un profil par défaut
     try {
       const defaultProfile = await Profile.create({

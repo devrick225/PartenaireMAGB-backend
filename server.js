@@ -121,6 +121,7 @@ app.use('/api/notifications', notificationsRoutes);
 app.use('/api/links', linksRoutes);
 app.use('/api/campaigns', campaignRoutes);
 app.use('/api/partnership', partnershipRoutes);
+app.use('/api/badges', require('./routes/badges'));
 
 // Route de santé
 app.get('/health', (req, res) => {

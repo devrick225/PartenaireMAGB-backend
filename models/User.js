@@ -271,8 +271,11 @@ const userSchema = new mongoose.Schema({
     default: 'classique'
   },
   
+  // Badges gagnés (catalogue et règles : services/badgeService.js). Un badge gagné reste acquis.
   badges: [{
+    code: String,
     name: String,
+    description: String,
     icon: String,
     earnedAt: {
       type: Date,

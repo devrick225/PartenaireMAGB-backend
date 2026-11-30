@@ -252,6 +252,7 @@ const setPartnerType = async (userId, type, { months, now = new Date(), paymentM
     await User.updateOne({ _id: user._id }, { $set: { partnerType: 'archange', archangeSince: now } });
     user.partnerType = 'archange';
     user.archangeSince = now;
+    await require('./badgeService').evaluateBadges(user._id);
   }
   if (months !== undefined && months !== null && months !== '') {
     await createCommitment(user, months, { now, paymentMethod });

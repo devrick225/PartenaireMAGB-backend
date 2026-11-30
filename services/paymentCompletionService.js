@@ -143,6 +143,11 @@ const completePayment = async (payment, { providerData = {}, transactionId = nul
     }
   }
 
+  // Badges (premier don, paliers, collecte, engagement honoré…) : ne lève jamais d'erreur
+  if (shouldCountStats) {
+    await require('./badgeService').evaluateBadges(idOf(payment.user));
+  }
+
   if (shouldCountStats) {
     const { notifyUser, formatAmount } = require('./notificationService');
     const source = donation || payment;

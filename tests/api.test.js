@@ -1434,3 +1434,67 @@ describe('Archanges du RIA', () => {
     expect(manual.status).toBe(400);
   });
 });
+
+// ---------------------------------------------------------------------------
+describe('Badges', () => {
+  const Notification = require('../models/Notification');
+  const badges = require('../services/badgeService');
+
+  const pay = async (user, extra = {}) => {
+    const donation = await helpers.createDonation(Donation, user, extra);
+    const p = await helpers.createMoneyFusionPayment(Payment, user, donation);
+    await completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+  };
+  const badgeNotifs = (user) => Notification.countDocuments({ recipients: user._id, 'data.badge': { $exists: true } });
+
+  test('premier don confirmé : badge « Premier don » attribué une seule fois, avec notification', async () => {
+    const user = await newUser();
+    await pay(user);
+    let fresh = await User.findById(user._id);
+    expect(fresh.badges.map(b => b.code)).toEqual(['premier_don']);
+    expect(await badgeNotifs(user)).toBe(1);
+
+    await pay(user);
+    await badges.evaluateBadges(user._id);
+    fresh = await User.findById(user._id);
+    expect(fresh.badges.filter(b => b.code === 'premier_don')).toHaveLength(1);
+    expect(await badgeNotifs(user)).toBe(1);
+  });
+
+  test('palier Bronze dépassé : badge Bronze', async () => {
+    const user = await newUser();
+    await pay(user, { amount: 300001 });
+    const codes = (await User.findById(user._id)).badges.map(b => b.code);
+    expect(codes).toEqual(expect.arrayContaining(['premier_don', 'bronze']));
+    expect(codes).not.toContain('argent');
+  });
+
+  test('GET /api/badges/me : catalogue, progression et rattrapage silencieux des anciens comptes', async () => {
+    const user = await newUser({ donationCount: 4, totalDonations: 20000 });
+    const res = await as(user.generateAuthToken(), request(app).get('/api/badges/me'));
+    expect(res.status).toBe(200);
+    const byCode = Object.fromEntries(res.body.data.badges.map(b => [b.code, b]));
+    expect(byCode.premier_don.earned).toBe(true);
+    expect(byCode.fidele.earned).toBe(false);
+    expect(byCode.fidele.progress).toMatchObject({ current: 4, target: 10, percent: 40 });
+    expect(res.body.data.earnedCount).toBe(1);
+    expect(res.body.data.total).toBe(badges.BADGES.length);
+    expect(await badgeNotifs(user)).toBe(0); // rattrapage sans notification
+  });
+
+  test('devenir Archange puis régler l\'année : badges « Archange du RIA » et « Engagement honoré »', async () => {
+    const user = await newUser();
+    const token = user.generateAuthToken();
+    const res = await as(token, request(app).put('/api/partnership/type').send({ type: 'archange', months: 1 }));
+    expect(res.status).toBe(200);
+    expect((await User.findById(user._id)).badges.map(b => b.code)).toContain('archange');
+
+    const donationId = res.body.data.current.installments[0].donationId;
+    const donation = await Donation.findById(donationId);
+    const p = await helpers.createMoneyFusionPayment(Payment, user, donation);
+    await completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+
+    const codes = (await User.findById(user._id)).badges.map(b => b.code);
+    expect(codes).toEqual(expect.arrayContaining(['archange', 'engagement_honore', 'premier_don', 'bronze']));
+  });
+});

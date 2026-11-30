@@ -68,6 +68,11 @@ const applyDonationChange = async (donation, updates, { performedBy = null, desc
     }
   }
 
+  // Badges mérités grâce à ce don validé à la main (ne lève jamais d'erreur)
+  if (newlyCompleted && userId) {
+    await require('./badgeService').evaluateBadges(userId);
+  }
+
   // Un don validé à la main (espèces, virement…) donne droit à un reçu comme les autres
   if (newlyCompleted && userId && !donation.notifications?.receiptSent) {
     try {
