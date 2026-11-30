@@ -1,6 +1,7 @@
 const express = require('express');
 const { body, query } = require('express-validator');
 const { authenticateToken, authorizeRoles } = require('../middleware/auth');
+const { listProviders } = require('../utils/paymentProviders');
 const {
   initializePayment,
   paymentCallback,
@@ -130,6 +131,8 @@ router.get('/callback', paymentCallback);
 // Schémas autorisés pour le deep link de retour (app de production et Expo Go en dev)
 const ALLOWED_DEEP_LINK_SCHEMES = ['partenairemagb:', 'exp:', 'exps:'];
 
+const { isAllowedWebReturnUrl } = require('../utils/webOrigins');
+
 const isAllowedDeepLink = (value) => {
   try {
     return ALLOWED_DEEP_LINK_SCHEMES.includes(new URL(value).protocol.toLowerCase());
@@ -163,6 +166,16 @@ router.get('/mobile-callback', (req, res) => {
     : ['failed', 'failure', 'no paid', 'error'].includes(rawStatus) ? 'failed'
     : rawStatus === 'cancelled' ? 'cancelled'
     : 'pending';
+
+  // Paiement lancé depuis le site web : le « deep link » est la page de retour du site
+  // (https://…/paiements/callback). Redirection directe, limitée à nos propres sites.
+  if (deepLink && isAllowedWebReturnUrl(deepLink)) {
+    const webUrl = new URL(deepLink);
+    if (donationId) webUrl.searchParams.set('donationId', donationId);
+    webUrl.searchParams.set('status', status);
+    if (token || transactionId) webUrl.searchParams.set('transactionId', token || transactionId);
+    return res.redirect(302, webUrl.toString());
+  }
 
   let targetDeepLink;
 
@@ -250,6 +263,14 @@ router.get('/mobile-callback', (req, res) => {
 });
 
 // GET /api/payments/reconciliation - Rapport de rapprochement (trésorerie)
+// @desc    Moyens de paiement disponibles (pilotés côté serveur, sans nouveau build mobile)
+// @route   GET /api/payments/providers
+// @access  Public
+router.get('/providers', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, data: { providers: listProviders() } });
+});
+
 router.get('/reconciliation', authenticateToken, authorizeRoles('admin', 'treasurer'), [
   query('days').optional().isInt({ min: 1, max: 90 }).withMessage('days doit être compris entre 1 et 90')
 ], getReconciliationReport);

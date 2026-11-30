@@ -129,10 +129,36 @@ const completePayment = async (payment, { providerData = {}, transactionId = nul
     console.warn('⚠️ WebSocket notifyPaymentCompleted:', wsError.message);
   }
 
+  // Don pour une collecte : alimenter le compteur (et fermer la collecte si l'objectif est atteint)
+  if (donation && donationNewlyCompleted && donation.campaign) {
+    await require('./campaignService').recordContribution(donation);
+  }
+
+  // Versement d'un Archange du RIA : mettre son engagement annuel à jour
+  if (donation && donationNewlyCompleted && donation.archangeCommitment) {
+    try {
+      await require('./archangeService').recordInstallmentPaid(donation);
+    } catch (archangeError) {
+      console.error(`❌ Erreur engagement Archange (don ${donation._id}):`, archangeError.message);
+    }
+  }
+
+  if (shouldCountStats) {
+    const { notifyUser, formatAmount } = require('./notificationService');
+    const source = donation || payment;
+    await notifyUser(idOf(payment.user), {
+      title: 'Paiement confirmé',
+      message: `Merci ! Votre don de ${formatAmount(source.amount, source.currency)} a bien été reçu.`,
+      type: 'payment',
+      data: { donationId: donation ? String(donation._id) : undefined, paymentId: String(payment._id) }
+    });
+  }
+
   if (donation && donationNewlyCompleted) {
     try {
       user = user || await loadUser(payment);
-      if (user && user.email) {
+      // Respecte « Notifications de dons par email » (Paramètres)
+      if (user && user.email && user.emailNotifications?.donations !== false) {
         await require('./emailService').sendDonationReceiptEmail(user.email, user.firstName, {
           receiptNumber: donation.receipt?.number,
           donorName: `${user.firstName} ${user.lastName}`,
@@ -147,6 +173,14 @@ const completePayment = async (payment, { providerData = {}, transactionId = nul
     } catch (emailError) {
       console.error(`❌ Erreur envoi reçu (paiement ${payment._id}):`, emailError.message);
     }
+
+    // SMS de confirmation si « SMS pour les dons » est activé (Paramètres)
+    user = user || await loadUser(payment).catch(() => null);
+    await require('./notificationService').smsDonationConfirmed(user, {
+      amount: donation.amount,
+      currency: donation.currency,
+      receiptNumber: donation.receipt?.number
+    });
   }
 
   return { completed: true, alreadyCompleted: false };
@@ -209,6 +243,21 @@ const failPayment = async (payment, reason, { code = null, status = 'failed', so
         donation.unmarkModified('status');
       }
     }
+  }
+
+  // Prévenir le donateur seulement si son don n'a pas été payé autrement
+  if (!donation || donation.status === 'failed') {
+    const { notifyUser, formatAmount } = require('./notificationService');
+    const source = donation || payment;
+    const expired = status === 'expired';
+    await notifyUser(idOf(payment.user), {
+      title: expired ? 'Paiement non finalisé' : 'Paiement non abouti',
+      message: expired
+        ? `Votre paiement de ${formatAmount(source.amount, source.currency)} n'a pas été finalisé à temps. Vous pouvez le reprendre depuis le détail du don.`
+        : `Votre paiement de ${formatAmount(source.amount, source.currency)} n'a pas abouti. Vous pouvez réessayer depuis le détail du don.`,
+      type: 'payment',
+      data: { donationId: donation ? String(donation._id) : undefined, paymentId: String(payment._id) }
+    });
   }
 
   try {

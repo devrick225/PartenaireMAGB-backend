@@ -361,6 +361,49 @@ describe('Finalisation des paiements (MoneyFusion)', () => {
     expect(u.partnerLevel).toBe('bronze');
   });
 
+  test('le reçu email respecte la préférence « Notifications de dons par email »', async () => {
+    const emailService = require('../services/emailService');
+    const original = emailService.sendDonationReceiptEmail;
+    const sentTo = [];
+    emailService.sendDonationReceiptEmail = async (email) => { sentTo.push(email); };
+    try {
+      const optedOut = await newUser({ emailNotifications: { donations: false, reminders: true, newsletters: false } });
+      const optedIn = await newUser();
+      for (const u of [optedOut, optedIn]) {
+        const d = await helpers.createDonation(Donation, u);
+        const p = await helpers.createMoneyFusionPayment(Payment, u, d);
+        await completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+      }
+      expect(sentTo).toEqual([optedIn.email]);
+    } finally {
+      emailService.sendDonationReceiptEmail = original;
+    }
+  });
+
+  test('SMS de confirmation seulement si « SMS pour les dons » est activé', async () => {
+    const smsService = require('../services/smsService');
+    const original = { isAvailable: smsService.isAvailable, sendSms: smsService.sendSms };
+    const sent = [];
+    smsService.isAvailable = () => true;
+    smsService.sendSms = async (to, message) => { sent.push({ to, message }); return { success: true }; };
+    try {
+      const optedIn = await newUser({ smsNotifications: { donations: true, reminders: false } });
+      const optedOut = await newUser();
+      for (const u of [optedIn, optedOut]) {
+        const d = await helpers.createDonation(Donation, u, { amount: 1000 });
+        const p = await helpers.createMoneyFusionPayment(Payment, u, d);
+        await completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+        // Une 2e confirmation (webhook + vérification) ne renvoie pas de SMS
+        await completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+      }
+      expect(sent).toHaveLength(1);
+      expect(sent[0].to).toBe(optedIn.phone);
+      expect(sent[0].message).toContain('1 000 FCFA');
+    } finally {
+      Object.assign(smsService, original);
+    }
+  });
+
   test('un don en euros est compté en XOF', async () => {
     const user = await newUser();
     const d = await helpers.createDonation(Donation, user, { amount: 200, currency: 'EUR' });
@@ -562,6 +605,27 @@ describe('Accès et garde-fous', () => {
     donation = await helpers.createDonation(Donation, owner);
     payment = await helpers.createMoneyFusionPayment(Payment, owner, donation);
     await completion.completePayment(await Payment.findById(payment._id).populate('user donation'), { source: 'test' });
+  });
+
+  test('aperçu du reçu : propriétaire uniquement, mêmes informations que le PDF', async () => {
+    const preview = await as(ownerToken, request(app).get(`/api/documents/donation-receipt/${donation._id}/preview`));
+    expect(preview.status).toBe(200);
+    const r = preview.body.data.receipt;
+    expect(r.donationId).toBe(String(donation._id));
+    expect(r.status).toBe('completed');
+    expect(r.categoryLabel).toBe('Don ponctuel');
+    expect(r.donor.name).toBe(`${owner.firstName} ${owner.lastName}`);
+    expect(r.amount).toBe(5000);
+
+    const forbidden = await as(otherToken, request(app).get(`/api/documents/donation-receipt/${donation._id}/preview`));
+    expect(forbidden.status).toBe(403);
+    const invalid = await as(ownerToken, request(app).get('/api/documents/donation-receipt/pas-un-id/preview'));
+    expect(invalid.status).toBe(400);
+
+    // Le PDF reste disponible
+    const pdf = await as(ownerToken, request(app).get(`/api/documents/donation-receipt/${donation._id}`));
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers['content-type']).toContain('application/pdf');
   });
 
   test('les statistiques personnelles ne sont plus à zéro', async () => {
@@ -892,6 +956,39 @@ describe('Notifications', () => {
       .send({ titre: 'Test', message: 'Destinataires invalides', destinataires: ['pas-un-id'] });
     expect(invalid.status).toBe(400);
   });
+
+  test('un paiement confirmé ou non abouti crée une notification in-app, lisible et marquable', async () => {
+    const user = await newUser();
+    const userToken = user.generateAuthToken();
+
+    const paidDonation = await helpers.createDonation(Donation, user);
+    const paid = await helpers.createMoneyFusionPayment(Payment, user, paidDonation);
+    await completion.completePayment(await Payment.findById(paid._id).populate('user donation'), { source: 'test' });
+    // Une seconde confirmation ne doit pas créer de doublon
+    await completion.completePayment(await Payment.findById(paid._id).populate('user donation'), { source: 'test' });
+
+    const failedDonation = await helpers.createDonation(Donation, user);
+    const failed = await helpers.createMoneyFusionPayment(Payment, user, failedDonation);
+    await completion.failPayment(await Payment.findById(failed._id).populate('user donation'), 'Refusé', { source: 'test' });
+
+    let mine = await as(userToken, request(app).get('/api/notifications/my'));
+    const titles = mine.body.data.notifications.map(n => n.titre);
+    expect(titles.filter(t => t === 'Paiement confirmé')).toHaveLength(1);
+    expect(titles).toContain('Paiement non abouti');
+    expect(mine.body.data.unreadCount).toBeGreaterThanOrEqual(2);
+    const confirmed = mine.body.data.notifications.find(n => n.titre === 'Paiement confirmé');
+    expect(confirmed.type).toBe('payment');
+    expect(confirmed.data.donationId).toBe(String(paidDonation._id));
+    expect(confirmed.read).toBe(false);
+
+    const count = await as(userToken, request(app).get('/api/notifications/my/unread-count'));
+    expect(count.body.data.unreadCount).toBe(mine.body.data.unreadCount);
+
+    await as(userToken, request(app).patch('/api/notifications/read-all'));
+    mine = await as(userToken, request(app).get('/api/notifications/my'));
+    expect(mine.body.data.unreadCount).toBe(0);
+    expect(mine.body.data.notifications.every(n => n.read)).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -921,6 +1018,34 @@ describe('Idempotence, relances et données renvoyées', () => {
     const res = await as(user.generateAuthToken(), request(app).post('/api/payments/initialize'))
       .send({ donationId: String(donation._id), provider: 'orange_money', paymentMethod: 'mobile_money' });
     expect(res.status).toBe(400);
+  });
+
+  test('les moyens de paiement se pilotent par variables d\'environnement', async () => {
+    const saved = { mf: process.env.MONEYFUSION_ENABLED, gp: process.env.GENIUSPAY_ENABLED };
+    try {
+      delete process.env.MONEYFUSION_ENABLED;
+      delete process.env.GENIUSPAY_ENABLED;
+      let res = await request(app).get('/api/payments/providers');
+      expect(res.status).toBe(200);
+      const byKey = (r) => Object.fromEntries(r.body.data.providers.map(p => [p.value, p.enabled]));
+      expect(byKey(res)).toEqual({ moneyfusion: true, geniuspay: false });
+
+      process.env.MONEYFUSION_ENABLED = 'false';
+      process.env.GENIUSPAY_ENABLED = 'true';
+      res = await request(app).get('/api/payments/providers');
+      expect(byKey(res)).toEqual({ moneyfusion: false, geniuspay: true });
+
+      const user = await newUser();
+      const donation = await helpers.createDonation(Donation, user);
+      const init = await as(user.generateAuthToken(), request(app).post('/api/payments/initialize'))
+        .send({ donationId: String(donation._id), provider: 'moneyfusion', paymentMethod: 'moneyfusion' });
+      expect(init.status).toBe(503);
+      expect(init.body.code).toBe('PROVIDER_DISABLED');
+      expect(init.body.error).toContain('GeniusPay');
+    } finally {
+      if (saved.mf === undefined) delete process.env.MONEYFUSION_ENABLED; else process.env.MONEYFUSION_ENABLED = saved.mf;
+      if (saved.gp === undefined) delete process.env.GENIUSPAY_ENABLED; else process.env.GENIUSPAY_ENABLED = saved.gp;
+    }
   });
 
   test('une échéance impayée est relancée à J+3 puis J+7, jamais plus', async () => {
@@ -1023,11 +1148,289 @@ describe('Callback mobile et erreurs', () => {
     expect(expo.text).toContain('exp://192.168.1.10:8081/--/payment/return?donationId=abc\\u0026status=completed\\u0026transactionId=tok9');
   });
 
+  test('retour mobile inchangé : page de retour vers l\'app (prod, Android, sans deep link)', async () => {
+    // App en production (MoneyFusion / GeniusPay renvoient vers cette page avec le deep link de l'app)
+    const deepLink = 'partenairemagb://payment/return?donationId=abc&status=pending';
+    const prod = await request(app).get('/api/payments/mobile-callback')
+      .query({ donationId: 'abc', statut: 'paid', token: 'tok2', deepLink });
+    expect(prod.status).toBe(200);
+    expect(prod.text).toContain('partenairemagb://payment/return?donationId=abc\\u0026status=completed\\u0026transactionId=tok2');
+    expect(prod.text).toContain("Retourner à l'application");
+
+    // Android : lien intent:// avec le schéma exact et le paquet de l'app
+    const android = await request(app).get('/api/payments/mobile-callback')
+      .set('User-Agent', 'Mozilla/5.0 (Linux; Android 14) Chrome/120 Mobile')
+      .query({ donationId: 'abc', status: 'completed', provider: 'geniuspay', deepLink });
+    expect(android.status).toBe(200);
+    expect(android.text).toContain('intent://payment/return?donationId=abc\\u0026status=completed#Intent;scheme=partenaireMagb;package=com.ericsou.PartenaireMAGB;end');
+
+    // Sans deep link (anciennes versions de l'app) : deep link de production construit par le serveur
+    const legacy = await request(app).get('/api/payments/mobile-callback')
+      .query({ donationId: 'abc', statut: 'paid' });
+    expect(legacy.status).toBe(200);
+    expect(legacy.text).toContain('partenaireMagb://payment/return?donationId=abc\\u0026status=completed');
+  });
+
+  test('retour web après paiement : redirection vers nos sites uniquement', async () => {
+    const site = require('../utils/webOrigins').allowedWebOrigins()[2];
+    const web = await request(app).get('/api/payments/mobile-callback')
+      .query({ donationId: 'abc', statut: 'paid', token: 'tok1', deepLink: `${site}/paiements/callback` });
+    expect(web.status).toBe(302);
+    expect(web.headers.location).toBe(`${site}/paiements/callback?donationId=abc&status=completed&transactionId=tok1`);
+
+    const evil = await request(app).get('/api/payments/mobile-callback')
+      .query({ donationId: 'abc', statut: 'paid', deepLink: 'https://evil.example/paiements/callback' });
+    expect(evil.status).toBe(200);
+    expect(evil.text).not.toContain('evil.example');
+  });
+
   test('JSON invalide : 400 ; origine CORS refusée : 403', async () => {
     const badJson = await request(app).post('/api/auth/login').set('Content-Type', 'application/json').send('{bad json');
     const badOrigin = await request(app).get('/api/payments').set('Origin', 'https://evil.example');
 
     expect(badJson.status).toBe(400);
     expect(badOrigin.status).toBe(403);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('Collectes (crowdfunding)', () => {
+  const Campaign = require('../models/Campaign');
+  const campaignService = require('../services/campaignService');
+
+  const confirm = async (Payment, donation, user) => {
+    const p = await helpers.createMoneyFusionPayment(Payment, user, donation);
+    return completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+  };
+
+  test('l\'admin lance une collecte ; elle se ferme seule à l\'objectif et garde le surplus', async () => {
+    const adminToken = (await newUser({ role: 'admin' })).generateAuthToken();
+    const alice = await newUser();
+    const bob = await newUser();
+
+    // Seul un admin peut créer
+    const forbidden = await as(alice.generateAuthToken(), request(app).post('/api/campaigns'))
+      .send({ title: 'Toiture', goalAmount: 10000 });
+    expect(forbidden.status).toBe(403);
+
+    const created = await as(adminToken, request(app).post('/api/campaigns'))
+      .send({ title: 'Toiture du temple', description: 'Refaire la toiture', goalAmount: 10000, minDonation: 1000 });
+    expect(created.status).toBe(201);
+    expect(created.body.data.campaign.status).toBe('draft');
+    const id = created.body.data.campaign.id;
+
+    // Un brouillon n'est pas visible des fidèles
+    const hidden = await as(alice.generateAuthToken(), request(app).get(`/api/campaigns/${id}`));
+    expect(hidden.status).toBe(404);
+
+    const launched = await as(adminToken, request(app).post(`/api/campaigns/${id}/launch`));
+    expect(launched.body.data.campaign.status).toBe('active');
+
+    // Don sous le minimum refusé ; don récurrent refusé
+    const tooSmall = await as(alice.generateAuthToken(), request(app).post('/api/donations'))
+      .send({ amount: 500, currency: 'XOF', category: 'don_ponctuel', type: 'one_time', paymentMethod: 'moneyfusion', campaign: id });
+    expect(tooSmall.status).toBe(400);
+
+    const d1 = await as(alice.generateAuthToken(), request(app).post('/api/donations'))
+      .send({ amount: 6000, currency: 'XOF', category: 'don_ponctuel', type: 'one_time', paymentMethod: 'moneyfusion', campaign: id });
+    expect(d1.status).toBe(201);
+
+    // Don de Bob créé AVANT la fermeture : son paiement confirmé après comptera (surplus)
+    const bobDonation = await helpers.createDonation(Donation, bob, { amount: 7000, campaign: id });
+
+    await confirm(Payment, await Donation.findById(d1.body.data.donation.id), alice);
+    let c = await Campaign.findById(id);
+    expect([c.raisedAmount, c.status]).toEqual([6000, 'active']);
+
+    await confirm(Payment, bobDonation, bob);
+    c = await Campaign.findById(id);
+    expect(c.status).toBe('reached');
+    expect(c.raisedAmount).toBe(13000);
+    expect(c.surplus).toBe(3000);
+    expect([c.donationsCount, c.contributorsCount]).toEqual([2, 2]);
+
+    // Notification « Objectif atteint » envoyée à tous
+    const notifs = await as(alice.generateAuthToken(), request(app).get('/api/notifications/my'));
+    expect(notifs.body.data.notifications.some(n => n.type === 'campaign' && n.titre.startsWith('Objectif atteint'))).toBe(true);
+
+    // Plus de nouveau don ni de nouveau paiement
+    const closedDonation = await as(alice.generateAuthToken(), request(app).post('/api/donations'))
+      .send({ amount: 2000, currency: 'XOF', category: 'don_ponctuel', type: 'one_time', paymentMethod: 'moneyfusion', campaign: id });
+    expect(closedDonation.status).toBe(409);
+    expect(closedDonation.body.code).toBe('CAMPAIGN_CLOSED');
+
+    const lateDonation = await helpers.createDonation(Donation, alice, { amount: 2000, campaign: id });
+    const lateInit = await as(alice.generateAuthToken(), request(app).post('/api/payments/initialize'))
+      .send({ donationId: String(lateDonation._id), provider: 'moneyfusion', paymentMethod: 'moneyfusion' });
+    expect(lateInit.status).toBe(409);
+
+    // Contributeurs publics : prénom + initiale
+    const detail = await as(bob.generateAuthToken(), request(app).get(`/api/campaigns/${id}`));
+    expect(detail.body.data.contributors).toHaveLength(2);
+    expect(detail.body.data.contributors.every(x => /^\S+ \S\.$|^Anonyme$/.test(x.name))).toBe(true);
+
+    // Suivi admin
+    const contributions = await as(adminToken, request(app).get(`/api/campaigns/${id}/contributions`));
+    expect(contributions.status).toBe(200);
+    expect(contributions.body.data.contributions.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test('une collecte échue se ferme au passage du cron ; relever l\'objectif rouvre une collecte atteinte', async () => {
+    const admin = await newUser({ role: 'admin' });
+    const user = await newUser();
+
+    const expiring = await Campaign.create({ title: 'Échue', goalAmount: 50000, status: 'active', startedAt: new Date(), endsAt: new Date(Date.now() + 60000) });
+    await Campaign.updateOne({ _id: expiring._id }, { $set: { endsAt: new Date(Date.now() - 1000) } });
+    await campaignService.closeExpiredCampaigns();
+    const e = await Campaign.findById(expiring._id);
+    expect([e.status, e.closedReason]).toEqual(['ended', 'end_date']);
+
+    const reached = await Campaign.create({ title: 'Atteinte', goalAmount: 5000, status: 'active', startedAt: new Date() });
+    await confirm(Payment, await helpers.createDonation(Donation, user, { amount: 5000, campaign: reached._id }), user);
+    expect((await Campaign.findById(reached._id)).status).toBe('reached');
+
+    const reopened = await as(admin.generateAuthToken(), request(app).put(`/api/campaigns/${reached._id}`)).send({ goalAmount: 20000 });
+    expect(reopened.body.data.campaign.status).toBe('active');
+
+    const closed = await as(admin.generateAuthToken(), request(app).post(`/api/campaigns/${reached._id}/close`));
+    expect(closed.body.data.campaign.status).toBe('ended');
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('Archanges du RIA', () => {
+  const ArchangeCommitment = require('../models/ArchangeCommitment');
+  const archange = require('../services/archangeService');
+  const Notification = require('../models/Notification');
+  const DAY = 24 * 3600 * 1000;
+
+  const pay = async (user, donationId) => {
+    const donation = await Donation.findById(donationId);
+    const p = await helpers.createMoneyFusionPayment(Payment, user, donation);
+    await completion.completePayment(await Payment.findById(p._id).populate('user donation'), { source: 'test' });
+  };
+
+  test('400 000 répartis en versements entiers égaux (1 à 5 mois)', () => {
+    expect(archange.splitAmount(400000, 3)).toEqual([133333, 133333, 133334]);
+    for (const n of [1, 2, 3, 4, 5]) {
+      const parts = archange.splitAmount(400000, n);
+      expect(parts).toHaveLength(n);
+      expect(parts.reduce((a, b) => a + b, 0)).toBe(400000);
+    }
+    expect(archange.planOptions().map(p => p.installmentAmount)).toEqual([400000, 200000, 133333, 100000, 80000]);
+  });
+
+  test('inscription en Archange, choix du plan, paiement des versements jusqu\'à « complété »', async () => {
+    const reg = await request(app).post('/api/auth/register').send({
+      firstName: 'Gabriel', lastName: 'Kone', email: 'gabriel.archange@example.com',
+      phone: '0700000777', password: 'Abcdefg1', country: 'CI', city: 'Abidjan', partnerType: 'archange'
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.body.data.user.partnerType).toBe('archange');
+    const token = reg.body.data.token;
+    const user = await User.findOne({ email: 'gabriel.archange@example.com' });
+
+    const before = await as(token, request(app).get('/api/partnership/me'));
+    expect(before.body.data.needsPlan).toBe(true);
+
+    const plan = await as(token, request(app).post('/api/partnership/commitments').send({ months: 2 }));
+    expect(plan.status).toBe(201);
+    const current = plan.body.data.current;
+    expect(current.installmentsCount).toBe(2);
+    expect(current.installments.map(i => i.amount)).toEqual([200000, 200000]);
+    expect(plan.body.data.needsPlan).toBe(false);
+
+    const donations = await Donation.find({ archangeCommitment: current.id }).sort({ installmentNumber: 1 });
+    expect(donations.map(d => [d.category, d.status, d.amount])).toEqual([
+      ['archange_ria', 'pending', 200000], ['archange_ria', 'pending', 200000]
+    ]);
+
+    // Un seul engagement par année
+    const again = await as(token, request(app).post('/api/partnership/commitments').send({ months: 1 }));
+    expect(again.status).toBe(409);
+
+    await pay(user, donations[0]._id);
+    let c = await ArchangeCommitment.findById(current.id);
+    expect([c.paidAmount, c.status]).toEqual([200000, 'active']);
+
+    await pay(user, donations[1]._id);
+    // Une confirmation en double ne compte pas deux fois
+    await archange.recordInstallmentPaid(await Donation.findById(donations[1]._id));
+    c = await ArchangeCommitment.findById(current.id);
+    expect([c.paidAmount, c.status]).toEqual([400000, 'completed']);
+    expect(await Notification.exists({ recipients: user._id, title: 'Contribution annuelle complète 🎉' })).toBeTruthy();
+  });
+
+  test('versement en retard : statut « en retard », relance unique par passage, il reste Archange', async () => {
+    const user = await newUser();
+    await archange.setPartnerType(user._id, 'archange', { months: 1 });
+    const c = await ArchangeCommitment.findOne({ user: user._id });
+    const later = new Date(c.installments[0].dueDate.getTime() + 2 * DAY);
+
+    const first = await archange.processDue(later);
+    expect(first.reminded).toBeGreaterThanOrEqual(1);
+    const second = await archange.processDue(later);
+    const fresh = await ArchangeCommitment.findById(c._id);
+    expect(fresh.status).toBe('overdue');
+    expect(fresh.installments[0].remindersSent).toBe(1);
+    expect(second.reminded).toBe(0);
+    expect((await User.findById(user._id)).partnerType).toBe('archange');
+    expect(await Notification.exists({ recipients: user._id, title: 'Versement Archange en retard' })).toBeTruthy();
+
+    // Payer le retard : l'engagement est complété
+    await pay(user, fresh.installments[0].donation);
+    expect((await ArchangeCommitment.findById(c._id)).status).toBe('completed');
+  });
+
+  test('date anniversaire : invitation à rechoisir un plan, nouvelle année à la suite', async () => {
+    const user = await newUser();
+    await archange.setPartnerType(user._id, 'archange', { months: 1 });
+    const c = await ArchangeCommitment.findOne({ user: user._id });
+    const afterYear = new Date(c.periodEnd.getTime() + DAY);
+
+    await archange.processDue(afterYear);
+    expect((await archange.processDue(afterYear)).renewals).toBe(0);
+    // Une seule invitation pour cet Archange (les autres engagements du jeu de test sont aussi échus)
+    expect(await Notification.countDocuments({ recipients: user._id, title: "Nouvelle année d'Archange" })).toBe(1);
+    expect((await archange.getStatus(user._id, afterYear)).needsPlan).toBe(true);
+
+    const next = await archange.createCommitment(await User.findById(user._id), 5, { now: afterYear });
+    expect(next.periodStart.getTime()).toBe(c.periodEnd.getTime());
+    expect(next.installments.map(i => i.amount)).toEqual([80000, 80000, 80000, 80000, 80000]);
+  });
+
+  test('repasser Partenaire Ordinaire annule les versements impayés', async () => {
+    const user = await newUser();
+    const token = user.generateAuthToken();
+    const res = await as(token, request(app).put('/api/partnership/type').send({ type: 'archange', months: 3 }));
+    expect(res.status).toBe(200);
+    expect(res.body.data.current.installments).toHaveLength(3);
+
+    const back = await as(token, request(app).put('/api/partnership/type').send({ type: 'ordinaire' }));
+    expect(back.body.data.partnerType).toBe('ordinaire');
+    expect(back.body.data.current).toBeNull();
+    const statuses = (await Donation.find({ user: user._id, category: 'archange_ria' })).map(d => d.status);
+    expect(statuses).toEqual(['cancelled', 'cancelled', 'cancelled']);
+  });
+
+  test('administration : liste des Archanges réservée au staff ; catégorie interdite aux dons manuels', async () => {
+    const user = await newUser();
+    await archange.setPartnerType(user._id, 'archange', { months: 4 });
+    const admin = await newUser({ role: 'admin' });
+
+    const list = await as(admin.generateAuthToken(), request(app).get('/api/partnership/admin/archanges'));
+    expect(list.status).toBe(200);
+    const row = list.body.data.archanges.find(r => r.user.id === String(user._id));
+    expect(row.state).toBe('active');
+    expect(row.current.installments).toHaveLength(4);
+    expect(list.body.data.summary.total).toBeGreaterThan(0);
+
+    const denied = await as(user.generateAuthToken(), request(app).get('/api/partnership/admin/archanges'));
+    expect(denied.status).toBe(403);
+
+    const manual = await as(user.generateAuthToken(), request(app).post('/api/donations').send({
+      amount: 400000, currency: 'XOF', category: 'archange_ria', type: 'one_time', paymentMethod: 'moneyfusion'
+    }));
+    expect(manual.status).toBe(400);
   });
 });

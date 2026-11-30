@@ -55,7 +55,11 @@ const createDonationValidation = [
   body('message')
     .optional()
     .isLength({ max: 500 })
-    .withMessage('Le message ne peut pas dépasser 500 caractères')
+    .withMessage('Le message ne peut pas dépasser 500 caractères'),
+  body('campaign')
+    .optional({ nullable: true, checkFalsy: true })
+    .isMongoId()
+    .withMessage('Collecte invalide')
 ];
 
 // Validation pour les paramètres de requête

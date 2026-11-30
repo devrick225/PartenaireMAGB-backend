@@ -129,7 +129,7 @@ const profileSchema = new mongoose.Schema({
     },
     preferredPaymentMethod: {
       type: String,
-      enum: ['card', 'mobile_money', 'bank_transfer', 'cash']
+      enum: ['moneyfusion', 'geniuspay', 'card', 'mobile_money', 'bank_transfer', 'cash'] // anciennes valeurs gardées pour les profils existants
     },
     donationCategories: [{
       type: String,

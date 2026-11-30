@@ -95,7 +95,7 @@ class PDFService {
         currentY += 25;
         doc.fontSize(10)
            .fillColor(this.colors.text)
-           .text(`Numéro de don: ${donation._id}`, 50, currentY)
+           .text(`Numéro de don: ${donation.receipt?.number || donation._id}`, 50, currentY)
            .text(`Date: ${new Date(donation.createdAt).toLocaleDateString('fr-FR')}`, 50, currentY + 15)
            .text(`Catégorie: ${this.formatCategory(donation.category)}`, 50, currentY + 30)
            .text(`Description: ${donation.description || 'Don thématique'}`, 50, currentY + 45);
@@ -286,6 +286,11 @@ class PDFService {
 
   formatCategory(category) {
     const categories = {
+      'don_ponctuel': 'Don ponctuel',
+      'don_mensuel': 'Don mensuel',
+      'don_trimestriel': 'Don trimestriel',
+      'don_semestriel': 'Don semestriel',
+      'archange_ria': 'Contribution Archange du RIA',
       'soutien': 'Soutien Général',
       'tithe': 'Dîme',
       'offering': 'Offrande',

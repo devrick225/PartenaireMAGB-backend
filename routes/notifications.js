@@ -6,12 +6,16 @@ const {
   getMyNotifications,
   createNotification,
   markNotificationRead,
+  getUnreadCount,
+  markAllNotificationsRead,
 } = require('../controllers/notificationController');
 
 const router = express.Router();
 
 router.get('/', authenticateToken, getNotifications);
 router.get('/my', authenticateToken, getMyNotifications);
+router.get('/my/unread-count', authenticateToken, getUnreadCount);
+router.patch('/read-all', authenticateToken, markAllNotificationsRead);
 router.post(
   '/',
   authenticateToken,

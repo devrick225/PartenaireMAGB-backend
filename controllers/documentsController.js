@@ -7,38 +7,95 @@ const mongoose = require('mongoose');
 
 const invalidId = (res) => res.status(400).json({ success: false, error: 'Identifiant invalide' });
 
+/**
+ * Don accessible pour un reçu : propriétaire, admin ou trésorier.
+ * Envoie la réponse d'erreur et renvoie null si l'accès est impossible.
+ */
+const loadReceiptDonation = async (req, res) => {
+  const { donationId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(donationId)) { invalidId(res); return null; }
+
+  const donation = await Donation.findById(donationId)
+    .populate('user', 'firstName lastName email phone partnerId')
+    .populate({
+      path: 'payment',
+      select: 'provider status transaction reference cinetpay.completedAt paydunya.completedAt'
+    })
+    .populate('campaign', 'title');
+
+  if (!donation) {
+    res.status(404).json({ success: false, error: 'Donation non trouvée' });
+    return null;
+  }
+  if (donation.user?._id?.toString() !== req.user.id && !['admin', 'treasurer'].includes(req.user.role)) {
+    res.status(403).json({ success: false, error: 'Accès non autorisé à cette donation' });
+    return null;
+  }
+  return donation;
+};
+
+// @desc    Contenu du reçu (mêmes informations que le PDF) pour l'aperçu dans l'application
+// @route   GET /api/documents/donation-receipt/:donationId/preview
+// @access  Private (Owner or Admin)
+const getDonationReceiptPreview = async (req, res) => {
+  try {
+    const donation = await loadReceiptDonation(req, res);
+    if (!donation) return;
+
+    const user = donation.user || {};
+    const payment = donation.payment || null;
+    const completedAt = payment
+      ? (payment.transaction?.completedAt || payment.cinetpay?.completedAt || payment.paydunya?.completedAt || null)
+      : null;
+
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      data: {
+        receipt: {
+          number: donation.receipt?.number || null,
+          donationId: String(donation._id),
+          status: donation.status,
+          statusLabel: pdfService.formatStatus(donation.status),
+          amount: donation.amount,
+          currency: donation.currency || 'XOF',
+          formattedAmount: pdfService.formatCurrency(donation.amount, donation.currency || 'XOF'),
+          category: donation.category,
+          categoryLabel: pdfService.formatCategory(donation.category),
+          type: donation.type,
+          date: donation.createdAt,
+          donor: {
+            name: [user.firstName, user.lastName].filter(Boolean).join(' '),
+            email: user.email || null,
+            phone: user.phone || null,
+            partnerId: user.partnerId || null
+          },
+          payment: payment ? {
+            provider: payment.provider,
+            providerLabel: pdfService.formatPaymentMethod(payment.provider),
+            reference: payment.transaction?.reference || String(payment._id),
+            completedAt
+          } : null,
+          campaign: donation.campaign && donation.campaign.title
+            ? { id: String(donation.campaign._id), title: donation.campaign.title }
+            : null,
+          organization: 'PARTENAIRE MAGB'
+        }
+      }
+    });
+  } catch (error) {
+    console.error('Erreur aperçu reçu:', error);
+    res.status(500).json({ success: false, error: "Erreur lors de la préparation de l'aperçu du reçu" });
+  }
+};
+
 // @desc    Télécharger le reçu de donation en PDF
 // @route   GET /api/documents/donation-receipt/:donationId
 // @access  Private (Owner or Admin)
 const downloadDonationReceipt = async (req, res) => {
   try {
-    const { donationId } = req.params;
-    const userId = req.user.id;
-
-    if (!mongoose.Types.ObjectId.isValid(donationId)) return invalidId(res);
-
-    // Récupérer la donation avec le paiement (singulier)
-    const donation = await Donation.findById(donationId)
-      .populate('user', 'firstName lastName email phone partnerId')
-      .populate({
-        path: 'payment',
-        select: 'provider status transaction reference cinetpay.completedAt paydunya.completedAt'
-      });
-
-    if (!donation) {
-      return res.status(404).json({
-        success: false,
-        error: 'Donation non trouvée'
-      });
-    }
-
-    // Vérifier que l'utilisateur a le droit d'accéder à cette donation
-    if (donation.user?._id?.toString() !== userId && !['admin', 'treasurer'].includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        error: 'Accès non autorisé à cette donation'
-      });
-    }
+    const donation = await loadReceiptDonation(req, res);
+    if (!donation) return;
 
     // Générer le PDF
     const pdfBuffer = await pdfService.generateDonationReceipt(donation, donation.user);
@@ -462,6 +519,7 @@ const generateUpcomingOccurrences = (recurringDonation, limit = 12) => {
 
 module.exports = {
   downloadDonationReceipt,
+  getDonationReceiptPreview,
   downloadDonationSchedulePDF,
   downloadDonationScheduleExcel,
   downloadDonationsReport,

@@ -27,6 +27,8 @@ class CronJobsService {
     this.setupRecurringDonationsJob();
     this.setupReconciliationJob();
     this.setupCleanupJob();
+    this.setupCampaignClosingJob();
+    this.setupArchangeJob();
     
     this.isInitialized = true;
     console.log('✅ Tâches cron initialisées avec succès');
@@ -272,6 +274,46 @@ class CronJobsService {
   }
 
   // Nettoyage des données anciennes (hebdomadaire)
+  // Fermeture des collectes dont la date de fin est passée (toutes les 5 minutes)
+  setupCampaignClosingJob() {
+    const job = cron.schedule('*/5 * * * *', async () => {
+      try {
+        const result = await require('./campaignService').closeExpiredCampaigns();
+        if (result.closed > 0) console.log('🎯 [CRON] Collectes échues fermées:', result);
+      } catch (error) {
+        console.error('❌ [CRON] Erreur fermeture des collectes:', error);
+        monitoring.captureException(error, { tags: { job: 'campaignClosing' } });
+      }
+    }, {
+      scheduled: false,
+      timezone: "Africa/Abidjan"
+    });
+
+    this.jobs.set('campaignClosing', job);
+    job.start();
+    console.log('✅ Tâche cron fermeture des collectes activée (toutes les 5 min)');
+  }
+
+  // Archanges du RIA (quotidien 8h30) : rappels d'échéance, retards, nouvelle année
+  setupArchangeJob() {
+    const job = cron.schedule('30 8 * * *', async () => {
+      try {
+        const result = await require('./archangeService').processDue();
+        console.log('😇 [CRON] Archanges du RIA:', result);
+      } catch (error) {
+        console.error('❌ [CRON] Erreur Archanges du RIA:', error);
+        monitoring.captureException(error, { tags: { job: 'archange' } });
+      }
+    }, {
+      scheduled: false,
+      timezone: "Africa/Abidjan"
+    });
+
+    this.jobs.set('archange', job);
+    job.start();
+    console.log('✅ Tâche cron Archanges du RIA activée (quotidien 8h30)');
+  }
+
   setupCleanupJob() {
     const job = cron.schedule('0 2 * * 0', async () => { // Dimanche 2h du matin
       try {

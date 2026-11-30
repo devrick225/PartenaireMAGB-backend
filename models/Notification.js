@@ -26,6 +26,17 @@ const notificationSchema = new mongoose.Schema({
     type: mongoose.Schema.ObjectId,
     ref: 'User',
   }],
+  // Catégorie, pour l'icône et la navigation dans l'app
+  type: {
+    type: String,
+    enum: ['general', 'payment', 'donation', 'ticket', 'campaign'],
+    default: 'general',
+  },
+  // Cible de la navigation au toucher (donationId, paymentId, ticketId…)
+  data: {
+    type: mongoose.Schema.Types.Mixed,
+    default: undefined,
+  },
   createdBy: {
     type: mongoose.Schema.ObjectId,
     ref: 'User',

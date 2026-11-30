@@ -3,6 +3,7 @@ const { query, param } = require('express-validator');
 const { authenticateToken, authorizeOwnerOrAdmin } = require('../middleware/auth');
 const {
   downloadDonationReceipt,
+  getDonationReceiptPreview,
   downloadDonationSchedulePDF,
   downloadDonationScheduleExcel,
   downloadDonationsReport,
@@ -57,6 +58,15 @@ router.get('/available', authenticateToken, getAvailableDocuments);
 // @route   GET /api/documents/donation-receipt/:donationId
 // @desc    Télécharger le reçu de donation en PDF
 // @access  Private (Owner or Admin)
+// @route   GET /api/documents/donation-receipt/:donationId/preview
+// @desc    Contenu du reçu pour l'aperçu dans l'application (sans téléchargement)
+// @access  Private (Owner or Admin)
+router.get('/donation-receipt/:donationId/preview',
+  authenticateToken,
+  donationIdValidation,
+  getDonationReceiptPreview
+);
+
 router.get('/donation-receipt/:donationId', 
   authenticateToken, 
   donationIdValidation, 

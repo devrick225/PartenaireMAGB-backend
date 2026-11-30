@@ -22,8 +22,20 @@ const mapNotification = (doc, viewer) => {
       ? 'tous'
       : (isStaff ? recipients : recipients.filter((id) => id === viewerId)),
     lue: isStaff ? readers : readers.filter((id) => id === viewerId),
+    // Champs pour l'app mobile
+    type: doc.type || 'general',
+    data: doc.data || null,
+    read: viewerId ? readers.includes(viewerId) : false,
   };
 };
+
+// Notifications visibles par un utilisateur : annonces générales + celles qui lui sont adressées
+const myNotificationsFilter = (userId) => ({
+  $or: [
+    { recipientsType: 'all' },
+    { recipientsType: 'users', recipients: userId },
+  ],
+});
 
 // GET /api/notifications
 const getNotifications = async (req, res) => {
@@ -61,19 +73,19 @@ const getNotifications = async (req, res) => {
 const getMyNotifications = async (req, res) => {
   try {
     const userId = new mongoose.Types.ObjectId(req.user.id);
-    const notifications = await Notification.find({
-      $or: [
-        { recipientsType: 'all' },
-        { recipientsType: 'users', recipients: userId },
-      ],
-    })
-      .sort({ createdAt: -1 })
-      .limit(300);
+    const filter = myNotificationsFilter(userId);
+    const limit = Math.min(parseInt(req.query.limit, 10) || 100, 300);
+
+    const [notifications, unreadCount] = await Promise.all([
+      Notification.find(filter).sort({ createdAt: -1 }).limit(limit),
+      Notification.countDocuments({ ...filter, readBy: { $ne: userId } }),
+    ]);
 
     res.json({
       success: true,
       data: {
         notifications: notifications.map((n) => mapNotification(n, req.user)),
+        unreadCount,
       },
     });
   } catch (error) {
@@ -185,7 +197,36 @@ const markNotificationRead = async (req, res) => {
   }
 };
 
+// GET /api/notifications/my/unread-count
+const getUnreadCount = async (req, res) => {
+  try {
+    const userId = new mongoose.Types.ObjectId(req.user.id);
+    const unreadCount = await Notification.countDocuments({ ...myNotificationsFilter(userId), readBy: { $ne: userId } });
+    res.json({ success: true, data: { unreadCount } });
+  } catch (error) {
+    console.error('Erreur getUnreadCount:', error);
+    res.status(500).json({ success: false, error: 'Erreur lors du comptage des notifications' });
+  }
+};
+
+// PATCH /api/notifications/read-all
+const markAllNotificationsRead = async (req, res) => {
+  try {
+    const userId = new mongoose.Types.ObjectId(req.user.id);
+    const result = await Notification.updateMany(
+      { ...myNotificationsFilter(userId), readBy: { $ne: userId } },
+      { $addToSet: { readBy: userId } }
+    );
+    res.json({ success: true, message: 'Notifications marquées comme lues', data: { updated: result.modifiedCount } });
+  } catch (error) {
+    console.error('Erreur markAllNotificationsRead:', error);
+    res.status(500).json({ success: false, error: 'Erreur lors du marquage des notifications' });
+  }
+};
+
 module.exports = {
+  getUnreadCount,
+  markAllNotificationsRead,
   getNotifications,
   getMyNotifications,
   createNotification,

@@ -9,6 +9,8 @@ const fusionPayService = require('../services/fusionPayService');
 const moneyFusionService = require('../services/moneyFusionService');
 const paydunyaService = require('../services/paydunyaService');
 const geniusPayService = require('../services/geniusPayService');
+const Campaign = require('../models/Campaign');
+const { PROVIDERS, isProviderEnabled, enabledProviderLabels } = require('../utils/paymentProviders');
 const {
   completePayment,
   failPayment,
@@ -87,13 +89,19 @@ const initializePayment = async (req, res) => {
 
     const { donationId, provider, paymentMethod, customerPhone, existingPaymentId } = req.body;
 
-    // GeniusPay désactivé tant que GENIUSPAY_ENABLED n'est pas à "true" (incident en production).
-    // Seule l'initialisation de nouveaux paiements est bloquée : les webhooks des paiements
-    // déjà lancés continuent d'être traités.
-    if ((provider === 'geniuspay' || paymentMethod === 'geniuspay') && process.env.GENIUSPAY_ENABLED !== 'true') {
+    // Moyens de paiement pilotés par variables d'environnement (MONEYFUSION_ENABLED, GENIUSPAY_ENABLED).
+    // Seule l'initialisation de nouveaux paiements est bloquée : les webhooks et vérifications
+    // des paiements déjà lancés continuent d'être traités.
+    const disabledProvider = [provider, paymentMethod].find(key => !isProviderEnabled(key));
+    if (disabledProvider) {
+      const alternatives = enabledProviderLabels();
+      const label = PROVIDERS[disabledProvider]?.label || disabledProvider;
       return res.status(503).json({
         success: false,
-        error: 'Le paiement GeniusPay est temporairement indisponible. Merci d\'utiliser MoneyFusion.'
+        code: 'PROVIDER_DISABLED',
+        error: alternatives.length
+          ? `Le paiement ${label} est temporairement indisponible. Merci d'utiliser ${alternatives.join(' ou ')}.`
+          : 'Les paiements sont temporairement indisponibles. Merci de réessayer plus tard.'
       });
     }
 
@@ -115,6 +123,20 @@ const initializePayment = async (req, res) => {
 
     // Un don déjà réglé ou annulé ne doit pas pouvoir être payé une seconde fois.
     // Les échéances d'un don récurrent sont des dons distincts (voir recurringDonationService).
+    // Collecte fermée (objectif atteint, date passée ou clôture) : plus de nouveau paiement
+    if (donation.campaign) {
+      const campaign = await Campaign.findById(donation.campaign);
+      if (campaign && !campaign.acceptsDonations()) {
+        return res.status(409).json({
+          success: false,
+          code: 'CAMPAIGN_CLOSED',
+          error: campaign.status === 'reached'
+            ? 'Cette collecte a atteint son objectif, elle est fermée. Merci !'
+            : 'Cette collecte est terminée.'
+        });
+      }
+    }
+
     if (['completed', 'refunded', 'cancelled'].includes(donation.status)) {
       return res.status(409).json({
         success: false,

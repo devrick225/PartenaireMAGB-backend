@@ -34,6 +34,10 @@ const keepRawEmail = (req, res, next) => {
 
 // Validations
 const registerValidation = [
+  body('partnerType')
+    .optional()
+    .isIn(['ordinaire', 'archange'])
+    .withMessage('Type de partenaire invalide'),
   body('firstName')
     .trim()
     .isLength({ min: 2, max: 50 })

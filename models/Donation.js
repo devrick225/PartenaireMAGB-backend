@@ -42,7 +42,8 @@ const donationSchema = new mongoose.Schema({
       'don_ponctuel',          // Don unique, sans engagement
       'don_libre',             // Don libre (legacy)
       'don_concert_femmes',    // Don Concert des Femmes (legacy)
-      'don_ria_2025'           // Don RIA 2025 (legacy)
+      'don_ria_2025',          // Don RIA 2025 (legacy)
+      'archange_ria'           // Versement de la contribution annuelle d'un Archange du RIA
     ],
     required: [true, 'La catégorie est requise']
   },
@@ -171,6 +172,14 @@ const donationSchema = new mongoose.Schema({
   },
   occurrenceNumber: Number,
 
+  // Versement d'un engagement annuel « Archange du RIA »
+  archangeCommitment: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'ArchangeCommitment'
+  },
+  installmentNumber: Number,
+  dueDate: Date,
+
   // Référence au paiement
   payment: {
     type: mongoose.Schema.ObjectId,
@@ -205,7 +214,8 @@ const donationSchema = new mongoose.Schema({
   // Informations de campagne/événement
   campaign: {
     type: mongoose.Schema.ObjectId,
-    ref: 'Campaign'
+    ref: 'Campaign',
+    index: true
   },
   event: {
     type: mongoose.Schema.ObjectId,
@@ -285,6 +295,7 @@ donationSchema.index({ createdAt: -1 });
 donationSchema.index({ 'recurring.isActive': 1 });
 donationSchema.index({ 'recurring.nextPaymentDate': 1 });
 donationSchema.index({ recurringParent: 1 }, { sparse: true });
+donationSchema.index({ archangeCommitment: 1 }, { sparse: true });
 donationSchema.index(
   { user: 1, idempotencyKey: 1 },
   { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }

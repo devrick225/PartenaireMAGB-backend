@@ -1,7 +1,8 @@
-const { amountInXofExpr } = require('../utils/currency');
+const { amountInXofExpr, toXOF } = require('../utils/currency');
 const { validationResult } = require('express-validator');
 const mongoose = require('mongoose');
 const Donation = require('../models/Donation');
+const Campaign = require('../models/Campaign');
 const Payment = require('../models/Payment');
 const User = require('../models/User');
 const { applyDonationChange } = require('../services/donationAdminService');
@@ -87,8 +88,36 @@ const createDonation = async (req, res) => {
       message,
       isAnonymous,
       recurring,
-      dedication
+      dedication,
+      campaign: campaignId
     } = req.body;
+
+    // Don pour une collecte : la collecte doit être ouverte, le don ponctuel et au-dessus du minimum
+    let campaign = null;
+    if (campaignId) {
+      campaign = await Campaign.findById(campaignId);
+      if (!campaign || !['active', 'reached', 'ended'].includes(campaign.status)) {
+        return res.status(404).json({ success: false, error: 'Collecte introuvable' });
+      }
+      if (!campaign.acceptsDonations()) {
+        return res.status(409).json({
+          success: false,
+          code: 'CAMPAIGN_CLOSED',
+          error: campaign.status === 'reached'
+            ? 'Cette collecte a atteint son objectif, elle est fermée. Merci !'
+            : 'Cette collecte est terminée.'
+        });
+      }
+      if (type === 'recurring') {
+        return res.status(400).json({ success: false, error: 'Les dons à une collecte sont uniquement ponctuels' });
+      }
+      if (toXOF(amount, currency || 'XOF') < campaign.minDonation) {
+        return res.status(400).json({
+          success: false,
+          error: `Le don minimum pour cette collecte est de ${campaign.minDonation.toLocaleString('fr-FR')} FCFA`
+        });
+      }
+    }
 
     const donationResponse = (donation, status, message) => res.status(status).json({
       success: true,
@@ -103,7 +132,8 @@ const createDonation = async (req, res) => {
           status: donation.status,
           receiptNumber: donation.receipt.number,
           createdAt: donation.createdAt,
-          recurring: donation.recurring
+          recurring: donation.recurring,
+          campaign: donation.campaign || null
         }
       }
     });
@@ -142,7 +172,8 @@ const createDonation = async (req, res) => {
       paymentMethod,
       message,
       isAnonymous: isAnonymous || false,
-      dedication
+      dedication,
+      ...(campaign ? { campaign: campaign._id } : {})
     };
 
     // Configuration pour les dons récurrents
@@ -251,7 +282,7 @@ const getDonation = async (req, res) => {
     const donation = await Donation.findById(id)
       .populate('user', 'firstName lastName email')
       .populate('payment', 'status provider amount currency transactionId')
-      .populate('campaign', 'name description')
+      .populate('campaign', 'title status goalAmount raisedAmount')
       .populate('event', 'name description date');
 
     if (!donation) {

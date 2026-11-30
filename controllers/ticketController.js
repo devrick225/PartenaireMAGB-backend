@@ -557,6 +557,17 @@ const changeTicketStatus = async (req, res) => {
     const mappedReason = status === 'closed' ? mapCloseReasonToEnum(reason) : reason;
     await ticket.changeStatus(status, req.user.id, mappedReason);
 
+    // Notification in-app du changement de statut (sauf statuts internes à l'équipe)
+    if (status !== 'waiting_admin') {
+      const STATUS_LABELS = { open: 'ouvert', in_progress: 'en cours de traitement', waiting_user: 'en attente de votre réponse', resolved: 'résolu', closed: 'fermé' };
+      await require('../services/notificationService').notifyUser(ticket.user?._id || ticket.user, {
+        title: `Ticket ${ticket.ticketNumber || ''} ${STATUS_LABELS[status] || 'mis à jour'}`.replace(/\s+/g, ' ').trim(),
+        message: `Votre demande « ${ticket.subject} » est maintenant ${STATUS_LABELS[status] || status}.`,
+        type: 'ticket',
+        data: { ticketId: String(ticket._id) }
+      });
+    }
+
     // Envoyer notification selon le nouveau statut
     try {
       let notificationType = 'updated';
@@ -1045,6 +1056,16 @@ const addTicketComment = async (req, res) => {
     );
 
     await ticket.save();
+
+    // Notification in-app au donateur quand l'équipe lui répond
+    if (!isInternal && !isOwner && ticket.user) {
+      await require('../services/notificationService').notifyUser(ticket.user._id || ticket.user, {
+        title: `Nouvelle réponse – ticket ${ticket.ticketNumber || ''}`.trim(),
+        message: trimmed.length > 160 ? `${trimmed.slice(0, 157)}…` : trimmed,
+        type: 'ticket',
+        data: { ticketId: String(ticket._id) }
+      });
+    }
 
     // Envoyer notification si ce n'est pas un commentaire interne
     if (!isInternal) {

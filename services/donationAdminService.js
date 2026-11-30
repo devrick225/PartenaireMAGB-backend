@@ -59,11 +59,21 @@ const applyDonationChange = async (donation, updates, { performedBy = null, desc
 
   const newlyCompleted = donation.status === 'completed' && oldStatus !== 'completed';
 
+  // Versement d'un Archange validé à la main (espèces, virement…) : engagement à jour
+  if (newlyCompleted && donation.archangeCommitment) {
+    try {
+      await require('./archangeService').recordInstallmentPaid(donation);
+    } catch (archangeError) {
+      console.error(`❌ Erreur engagement Archange (don ${donation._id}):`, archangeError.message);
+    }
+  }
+
   // Un don validé à la main (espèces, virement…) donne droit à un reçu comme les autres
   if (newlyCompleted && userId && !donation.notifications?.receiptSent) {
     try {
       const user = await User.findById(userId);
-      if (user?.email) {
+      // Respecte « Notifications de dons par email » (Paramètres)
+      if (user?.email && user.emailNotifications?.donations !== false) {
         await require('./emailService').sendDonationReceiptEmail(user.email, user.firstName, {
           receiptNumber: donation.receipt?.number,
           donorName: `${user.firstName} ${user.lastName}`,
@@ -78,6 +88,16 @@ const applyDonationChange = async (donation, updates, { performedBy = null, desc
     } catch (emailError) {
       console.error(`❌ Erreur envoi reçu (don ${donation._id}):`, emailError.message);
     }
+  }
+
+  // SMS de confirmation si « SMS pour les dons » est activé (Paramètres)
+  if (newlyCompleted && userId) {
+    const user = await User.findById(userId).catch(() => null);
+    await require('./notificationService').smsDonationConfirmed(user, {
+      amount: donation.amount,
+      currency: donation.currency,
+      receiptNumber: donation.receipt?.number
+    });
   }
 
   return { donation, oldStatus, newlyCompleted };

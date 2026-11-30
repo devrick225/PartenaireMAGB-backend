@@ -253,6 +253,17 @@ const userSchema = new mongoose.Schema({
     default: 0
   },
   
+  // Type de partenaire : « ordinaire » (montant et fréquence libres) ou
+  // « archange » (Archange du RIA : contribution annuelle fixe, 1 à 5 versements)
+  partnerType: {
+    type: String,
+    enum: ['ordinaire', 'archange'],
+    default: 'ordinaire',
+    index: true
+  },
+  // Date d'adhésion comme Archange (sert de date anniversaire)
+  archangeSince: Date,
+
   // Système de niveaux de partenaire
   partnerLevel: {
     type: String,

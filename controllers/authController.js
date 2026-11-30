@@ -71,7 +71,8 @@ const register = async (req, res) => {
       country,
       city,
       language,
-      currency
+      currency,
+      partnerType
     } = req.body;
 
     // Vérifier si l'utilisateur existe déjà
@@ -98,7 +99,9 @@ const register = async (req, res) => {
       country,
       city,
       language: language || 'fr',
-      currency: currency || 'XOF'
+      currency: currency || 'XOF',
+      // Archange du RIA : le plan de paiement (1 à 5 mois) se choisit après la connexion
+      ...(partnerType === 'archange' ? { partnerType: 'archange', archangeSince: new Date() } : {})
     });
 
     // Créer automatiquement un profil par défaut
@@ -168,6 +171,7 @@ const register = async (req, res) => {
           city: user.city,
           language: user.language,
           currency: user.currency,
+          partnerType: user.partnerType || 'ordinaire',
           partnerId: user.partnerId
         },
         token,
@@ -293,6 +297,7 @@ const login = async (req, res) => {
           isPhoneVerified: user.isPhoneVerified,
           profileComplete: profile?.isComplete || false,
           profileCompletionPercentage: profile?.profileCompletionPercentage || 0,
+          partnerType: user.partnerType || 'ordinaire',
           partnerId: user.partnerId
         },
         token,
@@ -682,6 +687,7 @@ const changePassword = async (req, res) => {
           role: user.role,
           isEmailVerified: user.isEmailVerified,
           isPhoneVerified: user.isPhoneVerified,
+          partnerType: user.partnerType || 'ordinaire',
           partnerId: user.partnerId,
           partnerLevel: user.partnerLevel,
           partnerLevelDetails: user.partnerLevelDetails
@@ -730,6 +736,7 @@ const getMe = async (req, res) => {
           lastLogin: user.lastLogin,
           createdAt: user.createdAt,
           profile: user.profile,
+          partnerType: user.partnerType || 'ordinaire',
           partnerId: user.partnerId,
           partnerLevel: user.partnerLevel,
           partnerLevelDetails: user.partnerLevelDetails

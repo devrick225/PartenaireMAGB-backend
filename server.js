@@ -20,6 +20,8 @@ const ministryRoutes = require('./routes/ministries');
 const documentsRoutes = require('./routes/documents');
 const notificationsRoutes = require('./routes/notifications');
 const linksRoutes = require('./routes/links');
+const campaignRoutes = require('./routes/campaigns');
+const partnershipRoutes = require('./routes/partnership');
 
 // Import des middlewares
 const errorHandler = require('./middleware/errorHandler');
@@ -38,12 +40,7 @@ const app = express();
 app.set('trust proxy', 1);
 
 // Configuration CORS
-const allowedOrigins = [
-  process.env.FRONTEND_URL || 'http://localhost:3000',
-  process.env.ADMIN_URL || 'http://localhost:3001',
-  process.env.FRONTEND_NEW_URL || 'http://localhost:8080',
-  'https://partenairemagb-frontend.onrender.com'
-].filter(Boolean);
+const allowedOrigins = require('./utils/webOrigins').allowedWebOrigins();
 
 const corsOptions = {
   origin: (origin, callback) => {
@@ -122,6 +119,8 @@ app.use('/api/ministries', ministryRoutes);
 app.use('/api/documents', documentsRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/links', linksRoutes);
+app.use('/api/campaigns', campaignRoutes);
+app.use('/api/partnership', partnershipRoutes);
 
 // Route de santé
 app.get('/health', (req, res) => {
